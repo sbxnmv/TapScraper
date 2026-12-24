@@ -18,12 +18,14 @@ import base64
 import gzip
 import http.client
 import json
+import os
 import queue
 import re
 import sqlite3
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -62,15 +64,20 @@ VERIFY_404 = True          # immediately mark as removed if detail page returns 
 VERIFY_MAX = 20000         # max 404 checks per run
 MAX_MISSING_RATIO = 0.5    # skip removal if more than this ratio disappeared (likely server error)
 
-DB_FILE = "tapaz.db"
+# Files are kept next to the script (or the .exe), not in the current folder.
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+DB_FILE = os.path.join(APP_DIR, "tapaz.db")
 
 # Browser-sourced Cloudflare cookie. cf_clearance expires over time and is tied
 # to User-Agent + IP. Refresh from browser if 403 persists.
-COOKIE = ""
+COOKIE = (
+    "cf_clearance=SzJyxO4cX1ag464OJj.5FQM3BTcZs7zUUt_VyqkDWK4-1793167856-1.2.1.1-"
+    ".flOfX0j3EhPrNxzN6SBw8_btqGkQ3gtmai6VaE5HOGYCVNLjPnd.m6QynSn472ynaEHww.WlacaIxLezLqC7nKNp_VisgvjihhKhB2lMp_W3lOIbnfAgLH_L_xz9vEyB8GGezLdFo58dbf1MnfEtENhmKquk6PSWZ0cuVDd06DOWkLlGOsi7eqosYNP6RUBxatar7J7IZexe24njzguCNU5nDclP7tITJ56kFZtoprCtGdf1J3WHWAqNzMEKlA_SnFxix.t7FgdqnVjKSN7maqideS9A3LjG80MSd6VyMUJ4.DP7r0Lm4ffzR.8Ou7YXX62CHX4KpZGxSAfmCDcU9BCW_hLUh4lrIfZrNMwIIRtCdk9pvteqbcA7pzGycnCTHltDzhtshRmCdNVDAvrVC4.3AS2sZpfZFaZBzrvprH5gKt2Kphwpk6xjt4SZlyvotnF7chLFKXeXrndSOWMf3rMLDcAS_4yFuavJwDfOgWBf8DVSUl7ieMr6ROuGjD4SOoLN3FLrKp67WObwUSFmg"
+)
 
 AUTO_COOKIE = True                     # open browser to refresh cookie on 403
-BROWSER_PROFILE = "tapaz_browser_profile"
-COOKIE_FILE = "tapaz_cookie.json"
+BROWSER_PROFILE = os.path.join(APP_DIR, "tapaz_browser_profile")
+COOKIE_FILE = os.path.join(APP_DIR, "tapaz_cookie.json")
 REFRESH_WAIT = 120                     # max seconds to wait for browser challenge pass
 HEADLESS = False                       # False recommended: headless browsers trigger CF faster
 # ------------------------------------------
@@ -698,7 +705,7 @@ def debug_dump(url, page):
             return
         _dbg["n"] += 1
         n = _dbg["n"]
-    fname = f"debug_views_{n}.html"
+    fname = os.path.join(APP_DIR, f"debug_views_{n}.html")
     with open(fname, "w", encoding="utf-8") as f:
         f.write(page)
     log(f"   View count not found: {url} (saved to '{fname}')")
@@ -1072,7 +1079,7 @@ def export_excel(db, slug, out_path=None):
     ):
         ws.append(row)
         n += 1
-    name = out_path or datetime.now().strftime(f"tapaz_{slug}_%Y-%m-%d_%H%M.xlsx")
+    name = out_path or os.path.join(APP_DIR, datetime.now().strftime(f"tapaz_{slug}_%Y-%m-%d_%H%M.xlsx"))
     wb.save(name)
     log(f"Excel exported: {name} ({n} ads)")
     return name
@@ -1104,6 +1111,8 @@ def execute_job(mode, cats, db_path=DB_FILE, limit=None, no_details=False):
     global DB_FILE, WORKERS, DETAIL_WORKERS, DELAY, AUTO_COOKIE
     DB_FILE = db_path
     reset_stop()
+    _cookie_gen["fails"] = 0
+    _dbg["n"] = 0
     load_saved_session()
 
     if mode == "excel":
@@ -1174,6 +1183,11 @@ class TapAzGUI:
 
         self._build_ui()
         set_log_sink(self._enqueue_log)
+        log(f"Python: {sys.executable}")
+        log(f"Data folder: {APP_DIR}")
+        if not HAS_CFFI:
+            log("WARNING: curl_cffi is not installed for this Python -> HTTP 403 is likely.")
+            log(f'Install: "{sys.executable}" -m pip install curl_cffi')
         self.refresh_stats()
         self.root.after(100, self._poll_queue)
 
@@ -1281,18 +1295,23 @@ class TapAzGUI:
         path = self.db_var.get().strip() or DB_FILE
         for item in self.stats_tree.get_children():
             self.stats_tree.delete(item)
+        if not os.path.exists(path):
+            self.stats_summary.configure(text="Database not created yet. Press Start.")
+            return
+        db = None
         try:
-            db = sqlite3.connect(path, timeout=10)
-            init_db(db)
+            db = sqlite3.connect(path, timeout=1)
             total = db.execute("SELECT COUNT(*) FROM ads").fetchone()[0]
             snaps = db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0]
             events = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             self.stats_summary.configure(text=f"Ads: {total} | Snapshots: {snaps} | Events: {events}")
             for cat, n, act in db.execute("SELECT category, COUNT(*), COALESCE(SUM(is_active),0) FROM ads GROUP BY category"):
                 self.stats_tree.insert("", "end", values=(cat, n, act))
-            db.close()
         except Exception as e:
             self.stats_summary.configure(text=f"Stats error: {e}")
+        finally:
+            if db is not None:
+                db.close()
 
     def start_job(self):
         global WORKERS, DETAIL_WORKERS, DELAY, AUTO_COOKIE
@@ -1326,6 +1345,8 @@ class TapAzGUI:
         def run():
             try:
                 execute_job(mode, cats, db_path=db_path, limit=limit, no_details=no_details)
+            except Exception:
+                log("ERROR:\n" + traceback.format_exc())
             finally:
                 self.msg_queue.put(("done", None))
 
